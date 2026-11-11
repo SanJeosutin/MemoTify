@@ -12,6 +12,7 @@
  *   0x4D04 CLOCK     u8 h, u8 m, u8 s, u8 phone_batt (255 unknown), u8 chg
  *   0x4D05 UI        u8 font_size, u8 history_lines, u8 flags, u8 align,
  *                    u8 brightness (0 restore, 1..10), u8 chunk_ds (0 default)
+ *   0x4D06 COVER     u8 w, u8 h, u8 flags (1 clear), 16x u32 BGRA pal, 4bit idx
  *   0x4D80 HELLO up  u8 proto, u16 w, u16 h, u8 caps (1 brightness, 2 battery)
  */
 #include "gm_plugin_lvgl_api.h"
@@ -25,6 +26,7 @@
 #define CH_LINE     0x4D03U
 #define CH_CLOCK    0x4D04U
 #define CH_UI       0x4D05U
+#define CH_COVER    0x4D06U
 #define CH_HELLO    0x4D80U
 
 #define LINE_NO_ANIM     0x01U
@@ -45,6 +47,13 @@
 #define BOX_PAD_Y   10
 #define BOX_BORDER  3
 #define BOX_RADIUS  12
+
+/* Album cover: phone sends ready-to-blit INDEXED_4BIT (16 BGRA entries then
+ * packed 4-bit indexes, even x in the high nibble). We never decode JPEG. */
+#define COVER_MAX      64
+#define COVER_PAL      64U
+#define COVER_GAP      14
+#define COVER_PAYLOAD_MAX (COVER_PAL + ((COVER_MAX + 1U) / 2U) * COVER_MAX)
 
 #define ANIM_MS      320U
 #define MAX_TEXT     256U
@@ -80,6 +89,12 @@ typedef struct {
     gm_plugin_lvgl_obj_t *bg, *title, *artist, *elapsed, *total;
     gm_plugin_lvgl_obj_t *bar_track, *bar_fill, *status, *box, *cur;
     gm_plugin_lvgl_obj_t *hist[2];
+
+    /* album cover */
+    gm_plugin_lvgl_obj_t *cover;
+    gm_plugin_lvgl_image_dsc_t cover_dsc;
+    uint8_t cover_w, cover_h;
+    bool cover_valid;
 
     /* text state */
     char track_title[128], track_artist[128];
@@ -121,6 +136,10 @@ typedef struct {
 } hud_t;
 
 static hud_t s;
+
+/* LVGL borrows this payload until the next image_set_source(); it must stay
+ * readable and unchanged, and its palette is read as 32-bit words. */
+_Alignas(4) static uint8_t s_cover_data[COVER_PAYLOAD_MAX];
 
 /* ------------------------------------------------------------- tiny helpers */
 
@@ -301,6 +320,7 @@ static void compute_layout(void)
 /* ------------------------------------------------------------------ redraw */
 
 static void apply_history_text(void);
+static void apply_cover(void);
 static void split_line(void);
 static void show_chunk(uint8_t index, bool animate);
 
@@ -383,10 +403,18 @@ static void apply_appearance(void)
     int32_t content_w = s.W - 2 * MARGIN;
     int i;
 
-    s.ui->obj_set_pos(s.title, MARGIN, TOP);
-    s.ui->obj_set_size(s.title, content_w, s.lh_large);
-    s.ui->obj_set_pos(s.artist, MARGIN, TOP + s.lh_large + 2);
-    s.ui->obj_set_size(s.artist, content_w, s.lh_def);
+    {
+        /* Shrink the text column when a cover is showing, so a long title
+         * is ellipsised instead of colliding with the art. */
+        int32_t text_w_avail = content_w;
+        if (s.cover_valid && s.cover_w != 0U)
+            text_w_avail -= (int32_t)s.cover_w + COVER_GAP;
+        if (text_w_avail < 80) text_w_avail = 80;
+        s.ui->obj_set_pos(s.title, MARGIN, TOP);
+        s.ui->obj_set_size(s.title, text_w_avail, s.lh_large);
+        s.ui->obj_set_pos(s.artist, MARGIN, TOP + s.lh_large + 2);
+        s.ui->obj_set_size(s.artist, text_w_avail, s.lh_def);
+    }
     show(s.title, show_track);
     show(s.artist, show_track);
 
@@ -424,6 +452,7 @@ static void apply_appearance(void)
     apply_history_text();
     update_progress(true);
     update_status(true);
+    apply_cover();
 }
 
 static gm_plugin_result_t build_ui(void)
@@ -458,7 +487,23 @@ static gm_plugin_result_t build_ui(void)
     s.hist[1] = mklabel(MARGIN, s.slot_y[1], s.W - 2 * MARGIN, s.lh_hist, s.font_hist,
                         fg_level(), GM_PLUGIN_LVGL_TEXT_ALIGN_LEFT, GM_PLUGIN_LVGL_LABEL_CLIP);
 
-    if (s.title == 0 || s.artist == 0 || s.elapsed == 0 || s.total == 0 || s.bar_track == 0 ||
+    /* A valid 1x1 source is required up front; real art replaces it on
+     * CH_COVER. Palette entry 0 stays black, so the placeholder is invisible. */
+    s.libc->memset(s_cover_data, 0, COVER_PAL + 1U);
+    s.cover_dsc.struct_size = (uint16_t)sizeof(gm_plugin_lvgl_image_dsc_t);
+    s.cover_dsc.width = 1;
+    s.cover_dsc.height = 1;
+    s.cover_dsc.format = GM_PLUGIN_LVGL_IMAGE_INDEXED_4BIT;
+    s.cover_dsc.reserved = 0U;
+    s.cover_dsc.data = s_cover_data;
+    s.cover_dsc.data_size = COVER_PAL + 1U;
+    s.cover = s.ui->image_create(s.root, &s.cover_dsc);
+    if (s.cover != 0) {
+        plain(s.cover);
+        show(s.cover, false);
+    }
+
+    if (s.cover == 0 || s.title == 0 || s.artist == 0 || s.elapsed == 0 || s.total == 0 || s.bar_track == 0 ||
         s.bar_fill == 0 || s.status == 0 || s.box == 0 || s.cur == 0 ||
         s.hist[0] == 0 || s.hist[1] == 0)
         return GM_PLUGIN_ENOMEM;
@@ -635,6 +680,54 @@ static void set_ui(const uint8_t *d, uint32_t n)
     set_brightness(d[4]);
 }
 
+static void apply_cover(void)
+{
+    if (s.cover == 0) return;
+    if (!s.cover_valid || s.cover_w == 0U || s.cover_h == 0U ||
+        (s.ui_flags & UI_SHOW_TRACK) == 0U) {
+        show(s.cover, false);
+        return;
+    }
+    s.cover_dsc.struct_size = (uint16_t)sizeof(gm_plugin_lvgl_image_dsc_t);
+    s.cover_dsc.width = s.cover_w;
+    s.cover_dsc.height = s.cover_h;
+    s.cover_dsc.format = GM_PLUGIN_LVGL_IMAGE_INDEXED_4BIT;
+    s.cover_dsc.reserved = 0U;
+    s.cover_dsc.data = s_cover_data;
+    s.cover_dsc.data_size = COVER_PAL + ((uint32_t)(s.cover_w + 1U) / 2U) * s.cover_h;
+    if (s.ui->image_set_source(s.cover, &s.cover_dsc) != GM_PLUGIN_OK) {
+        show(s.cover, false);
+        return;
+    }
+    /* Right-aligned with the content margin, level with the title row. Root-
+     * level absolute coords: Host LVGL child padding is unreliable here. */
+    s.ui->obj_set_pos(s.cover, s.W - MARGIN - s.cover_w, TOP);
+    s.ui->obj_set_size(s.cover, s.cover_w, s.cover_h);
+    show(s.cover, true);
+}
+
+/* CH_COVER: u8 w, u8 h, u8 flags, [16x u32 BGRA palette, packed indexes] */
+static void set_cover(const uint8_t *d, uint32_t n)
+{
+    uint32_t need;
+    if (n < 3U) return;
+    if ((d[2] & 0x01U) != 0U || d[0] == 0U || d[1] == 0U) {   /* CLEAR */
+        s.cover_valid = false;
+        s.cover_w = 0U; s.cover_h = 0U;
+        apply_cover();
+        return;
+    }
+    if (d[0] > COVER_MAX || d[1] > COVER_MAX) return;
+    need = COVER_PAL + ((uint32_t)(d[0] + 1U) / 2U) * d[1];
+    if (n < 3U + need || need > sizeof(s_cover_data)) return;
+    /* Copy: the event payload is borrowed for this callback only. */
+    s.libc->memcpy(s_cover_data, d + 3, need);
+    s.cover_w = d[0];
+    s.cover_h = d[1];
+    s.cover_valid = true;
+    apply_cover();
+}
+
 static void send_hello(void)
 {
     uint8_t p[6];
@@ -672,6 +765,8 @@ static gm_plugin_result_t on_start(void *ctx)
     s.brightness_owned = false;
     s.animating = false;
     s.chunk_count = 0; s.chunk_next = 0;
+    s.cover_valid = false;
+    s.cover_w = 0U; s.cover_h = 0U;
     s.libc->memset(s.hist_text, 0, sizeof(s.hist_text));
 
     compute_layout();
@@ -756,6 +851,9 @@ static bool on_event(void *ctx, const gm_plugin_event_t *e)
     case CH_UI:
         set_ui(d, n);
         return true;
+    case CH_COVER:
+        set_cover(d, n);
+        return true;
     default:
         return false;
     }
@@ -771,6 +869,7 @@ static void on_stop(void *ctx)
     s.bg = s.title = s.artist = s.elapsed = s.total = 0;
     s.bar_track = s.bar_fill = s.status = s.box = s.cur = 0;
     s.hist[0] = s.hist[1] = 0;
+    s.cover = 0;
     s.animating = false;
 }
 
@@ -788,6 +887,7 @@ gm_plugin_result_t gm_plugin_entry(const gm_plugin_host_api_t *host, gm_plugin_d
     s.ui = host->graphics.lvgl;
     if (s.ui->struct_size < GM_PLUGIN_LVGL_API_MIN_SIZE ||
         !GM_PLUGIN_VERSION_COMPATIBLE(s.ui->api_version, GM_PLUGIN_LVGL_API_MIN_VERSION) ||
+        s.ui->image_create == 0 || s.ui->image_set_source == 0 ||
         s.ui->text_get_next_line == 0 || s.ui->text_get_size == 0 || s.ui->font_get_line_height == 0)
         return GM_PLUGIN_EVERSION;
     if (gm_plugin_libc_get(host, &s.libc) != GM_PLUGIN_OK) return GM_PLUGIN_ENOTSUP;

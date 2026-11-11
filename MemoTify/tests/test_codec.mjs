@@ -20,6 +20,7 @@ it('channel numbers match memotify_hud.c', () => {
   assert.equal(CH.LINE, 0x4D03);
   assert.equal(CH.CLOCK, 0x4D04);
   assert.equal(CH.UI, 0x4D05);
+  assert.equal(CH.COVER, 0x4D06);
   assert.equal(CH.HELLO, 0x4D80);
 });
 

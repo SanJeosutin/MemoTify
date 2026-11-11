@@ -11,6 +11,7 @@ export const CH = Object.freeze({
   LINE: 0x4D03,
   CLOCK: 0x4D04,
   UI: 0x4D05,
+  COVER: 0x4D06,
   HELLO: 0x4D80,
 });
 

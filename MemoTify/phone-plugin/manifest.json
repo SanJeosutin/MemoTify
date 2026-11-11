@@ -14,7 +14,7 @@
     {
       "name": "device.messaging",
       "required": true,
-      "scope": { "channels": [19712, 19713, 19714, 19715, 19716, 19717, 19840] }
+      "scope": { "channels": [19712, 19713, 19714, 19715, 19716, 19717, 19718, 19840] }
     },
     {
       "name": "device.events",

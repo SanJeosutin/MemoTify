@@ -13,6 +13,7 @@ check CH_PROGRESS 4D02
 check CH_LINE     4D03
 check CH_CLOCK    4D04
 check CH_UI       4D05
+check CH_COVER    4D06
 check CH_HELLO    4D80
 check LINE_NO_ANIM     01
 check LINE_PLACEHOLDER 02
