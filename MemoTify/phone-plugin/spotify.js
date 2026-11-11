@@ -226,6 +226,21 @@ export function createClient({ clientId, store, fetchImpl = fetch }) {
         headers: { ...(init && init.headers), Authorization: `Bearer ${accessToken}` },
       });
       if (resp.status === 401) { await this.refresh(); return this.api(path, init); }
+      if (resp.status === 429) {
+        // Carry the server's own budget so the poll loop backs off exactly as
+        // asked instead of retrying into a deeper rate limit.
+        const header = resp.headers && typeof resp.headers.get === 'function'
+          ? resp.headers.get('Retry-After')
+          : null;
+        const seconds = Number(header);
+        const retryAfterMs = Number.isFinite(seconds) && seconds > 0
+          ? seconds * 1000
+          : DEFAULT_RATE_LIMIT_BACKOFF_MS;
+        throw Object.assign(
+          new Error(`rate limited, retrying in ${Math.round(retryAfterMs / 1000)}s`),
+          { retryAfterMs },
+        );
+      }
       return resp;
     },
     async currentlyPlaying() {

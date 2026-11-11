@@ -46,6 +46,9 @@ export function holdFor(lines, idx, positionMs, durationMs) {
   return Math.max(0, next - positionMs);
 }
 
+/** A lyric lookup is best-effort; never let a slow host hold up the HUD. */
+export const LYRIC_TIMEOUT_MS = 6000;
+
 /**
  * Fetch synced lyrics for a track. Tries the exact-metadata endpoint first
  * (it respects duration, so covers/live versions don't win), then search.
@@ -63,11 +66,20 @@ export async function fetchLyrics({ title, artist, album, durationMs }, fetchImp
   ];
   for (const url of attempts) {
     let data;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = setTimeout(() => controller && controller.abort(), LYRIC_TIMEOUT_MS);
     try {
-      const resp = await fetchImpl(url, { headers: { 'Lrclib-Client': 'MemoTify v0.1.0' } });
+      const resp = await fetchImpl(url, {
+        headers: { 'Lrclib-Client': 'MemoTify v0.2.0' },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
       if (!resp.ok) continue;
       data = await resp.json();
-    } catch { continue; }
+    } catch {
+      continue;                     // timeout, abort, offline — all best-effort
+    } finally {
+      clearTimeout(timer);          // never leave a timer pinning the runtime
+    }
     const list = Array.isArray(data) ? data : [data];
     const hit = list.find((d) => d && d.syncedLyrics);
     if (hit) {
