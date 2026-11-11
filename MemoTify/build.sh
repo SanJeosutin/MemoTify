@@ -32,7 +32,16 @@ build_glass() {
     cp "$OUT/$f" "$HERE/releases/"
     cp "$OUT/$f" "$EX/"
   done
-  echo "OK -> releases/$NAME.gmp"
+  # Always report size + identity. The SDK's build is incremental, so a no-op
+  # run prints only "Built ..." with no `packed XIP` size line, which makes a
+  # perfectly good cached artifact look suspicious. Restate it unconditionally.
+  echo "OK -> releases/$NAME.gmp  ($(wc -c < "$OUT/$NAME.gmp" | tr -d ' ') B, sha $(shasum "$OUT/$NAME.gmp" | cut -c1-12))"
+  if [ -f "$SDK/GlassSDK/build-host/.build/darwin-arm64/artifacts/$NAME/$NAME.elf" ]; then
+    echo "     .bss/.data: $(
+      "$HOME/Library/Caches/GMPluginSDK/toolchains"/xpack-riscv-none-elf-gcc-*/bin/riscv-none-elf-size \
+        "$SDK/GlassSDK/build-host/.build/darwin-arm64/artifacts/$NAME/$NAME.elf" 2>/dev/null | tail -1 || echo 'n/a'
+    )"
+  fi
 }
 
 build_phone() {
