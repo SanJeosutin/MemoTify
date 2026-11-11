@@ -52,25 +52,89 @@ export function interpolatedPosition(track, nowMs) {
   return Math.min(track.durationMs, track.progressMs + (nowMs - track.fetchedAt));
 }
 
-/** Never hammer the Web API, even if a track reports as already finished. */
-export const MIN_POLL_MS = 1000;
-/** Spotify needs a moment to report the *next* track after a boundary. */
-export const TRACK_END_GRACE_MS = 1200;
+/**
+ * Polling cadence. Externally-initiated changes (the user pausing in the
+ * Spotify app, a headphone button) are only discoverable by polling — the Web
+ * API has no push channel — so these intervals ARE the worst-case HUD latency
+ * for those actions. Actions routed through this plugin are applied
+ * optimistically and never wait for a poll.
+ *
+ * Budget while playing: 60/1.2 = 50 req/min, bursting ~60/min inside the
+ * activity window. /me/player/currently-playing is cheap, but this is the one
+ * knob that touches Spotify's quota — raise PLAYING_MS if a 429 ever appears.
+ */
+export const POLL = Object.freeze({
+  /** Inside the activity window: the user is actively fiddling, stay snappy. */
+  ACTIVE_MS: 600,
+  /** Steady state while playing — the floor on external-action latency. */
+  PLAYING_MS: 1200,
+  /** Paused: only a resume can happen, and our own resume is optimistic. */
+  PAUSED_MS: 5000,
+  /** How long after any activity we keep polling at ACTIVE_MS. */
+  ACTIVITY_WINDOW_MS: 8000,
+  /** Never hammer the API, even if a track reports as already finished. */
+  MIN_MS: 600,
+  /** Spotify needs a moment to report the *next* track after a boundary. */
+  TRACK_END_GRACE_MS: 1200,
+});
+
+/* Kept so older callers/tests keep working; POLL is the source of truth. */
+export const MIN_POLL_MS = POLL.MIN_MS;
+export const TRACK_END_GRACE_MS = POLL.TRACK_END_GRACE_MS;
+
+/** Used when a 429 arrives with no usable Retry-After header. */
+export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 5000;
 
 /**
  * How long to wait before re-checking Spotify.
  *
- * A fixed interval makes an automatic track change take up to `idleMs` to
- * appear on the glasses. Since we know the duration and position, we can wake
- * up just after the current track is due to end and pick the new song up
- * almost immediately. Mid-track we still fall back to `idleMs` so a manual
- * skip, pause or device switch is caught too.
+ * Three inputs: whether the user was recently active, whether playback is
+ * running, and whether the track is about to end (wake just past the boundary
+ * to catch the next song immediately).
+ *
+ * When the boundary falls inside the interval we were about to wait anyway, we
+ * aim at `remaining + TRACK_END_GRACE_MS` instead of the base interval — even
+ * when that is marginally later. Spotify needs the grace period to start
+ * reporting the *next* track, so polling before it has elapsed just burns a
+ * request on the song we already know about.
+ *
+ * @param track           normalised track, or null when nothing is playing
+ * @param nowMs           Date.now()
+ * @param lastActivityAt  timestamp of the last user action / detected change
  */
-export function nextPollDelay(track, nowMs, idleMs) {
-  if (!track || !track.playing || !track.durationMs) return idleMs;
-  const remaining = track.durationMs - interpolatedPosition(track, nowMs);
-  if (remaining + TRACK_END_GRACE_MS >= idleMs) return idleMs;
-  return Math.max(MIN_POLL_MS, remaining + TRACK_END_GRACE_MS);
+export function nextPollDelay(track, nowMs, lastActivityAt = -Infinity) {
+  const active = nowMs - lastActivityAt < POLL.ACTIVITY_WINDOW_MS;
+  const playing = !!(track && track.playing);
+  const base = active ? POLL.ACTIVE_MS : (playing ? POLL.PLAYING_MS : POLL.PAUSED_MS);
+
+  if (playing && track.durationMs) {
+    const remaining = track.durationMs - interpolatedPosition(track, nowMs);
+    if (remaining < base) {
+      return Math.max(POLL.MIN_MS, remaining + POLL.TRACK_END_GRACE_MS);
+    }
+  }
+  return base;
+}
+
+/** Default allowed disagreement between our clock and the glasses', in ms. */
+export const PROGRESS_TOLERANCE_MS = 1500;
+
+/**
+ * Should we send a fresh CH_PROGRESS?
+ *
+ * The glasses run their own clock from the last push, so a steady playing
+ * track needs no traffic. But a seek changes position without changing the
+ * track id or the play state, and used to go unnoticed entirely — the HUD
+ * progress bar stayed wrong until the next song.
+ *
+ * @param pushed  {trackId, positionMs, playing, atMs} of the last push, or null
+ */
+export function shouldPushProgress(track, nowMs, pushed, toleranceMs = PROGRESS_TOLERANCE_MS) {
+  if (!track) return false;
+  if (!pushed || pushed.trackId !== track.id) return true;
+  if (pushed.playing !== track.playing) return true;
+  const glassesThinks = pushed.positionMs + (pushed.playing ? nowMs - pushed.atMs : 0);
+  return Math.abs(interpolatedPosition(track, nowMs) - glassesThinks) > toleranceMs;
 }
 
 export function normaliseTrack(payload, nowMs) {
