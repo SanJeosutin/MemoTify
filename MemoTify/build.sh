@@ -50,3 +50,13 @@ case "$TARGET" in
   glass) build_glass ;;
   phone) build_phone ;;
 esac
+
+# Studio validates the SELECTED directory for a complete PhoneSDK, which only the
+# SDK workspace has. Selecting this repo fails with "missing or incomplete PhoneSDK".
+cat <<EOF
+
+Import into MemoMind Plugin Studio
+  Import workspace -> $SDK
+                      (NOT $HERE - it has no PhoneSDK/, Studio will reject it)
+  or Import package -> $HERE/releases/$NAME.gmp   (glasses plugin only, no workspace needed)
+EOF

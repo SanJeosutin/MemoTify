@@ -13,10 +13,10 @@ import { CH, LINE_FLAG, ping, track, progress, line, clock, ui, parseHello } fro
 import { fetchLyrics, indexAt, holdFor } from './lyrics.js';
 import {
   REDIRECT_URI, createClient, buildAuthUrl, challengeFor, makeVerifier,
-  extractCode, interpolatedPosition,
+  extractCode, interpolatedPosition, nextPollDelay,
 } from './spotify.js';
 
-const POLL_MS = 15000;      // Spotify playback poll
+const POLL_MS = 15000;      // idle Spotify poll; shortens near a track boundary
 const TICK_MS = 250;        // lyric clock
 const CLOCK_MS = 30000;     // wall clock / battery push
 const WATCHDOG_MS = 5000;
@@ -40,7 +40,6 @@ let lastIdx = Number.MIN_SAFE_INTEGER;
 let hudPresent = false;
 let trackDelivered = false;
 let watchdogTries = 0;
-let polling = false;
 
 const store = {
   get: async (k) => { try { return (await gm.storage.get(k)).value ?? null; } catch { return null; } },
@@ -85,9 +84,17 @@ const pushTrack = () => {
 const resendAll = () => { pushUi(); pushClock(); pushTrack(); };
 
 // ── playback poll ─────────────────────────────────────────────────────────
-async function poll() {
-  if (polling || !spotify || !spotify.signedIn) return;
-  polling = true;
+/** In-flight poll, so a concurrent caller joins it instead of being dropped. */
+let inFlight = null;
+
+function poll() {
+  if (!spotify || !spotify.signedIn) return Promise.resolve();
+  if (inFlight) return inFlight;
+  inFlight = pollOnce().finally(() => { inFlight = null; });
+  return inFlight;
+}
+
+async function pollOnce() {
   try {
     const t = await spotify.currentlyPlaying();
     const changed = (!t !== !current) || (t && current && t.id !== current.id);
@@ -101,6 +108,8 @@ async function poll() {
       if (changed) {
         lyrics = [];
         lyricsForId = t.id;
+        // Push the new title/artist/duration first so the HUD switches songs
+        // the instant we notice, instead of waiting on the lyric fetch.
         pushTrack();
         send(CH.LINE, line('Loading lyrics…', 0, LINE_FLAG.NO_ANIM | LINE_FLAG.PLACEHOLDER));
         const r = await fetchLyrics(t);
@@ -121,10 +130,29 @@ async function poll() {
     }
   } catch (err) {
     setState(`error: ${err.message}`, true);
-  } finally {
-    polling = false;
   }
 }
+
+/**
+ * Self-rescheduling poll loop. A fixed 15 s interval meant an automatic song
+ * change could take up to 15 s to reach the glasses; instead we re-arm after
+ * every poll, waking just past the current track's end so the next song is
+ * picked up within ~1-2 s.
+ */
+let pollTimer = null;
+
+function schedulePoll(delayMs) {
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = setTimeout(pollLoop, delayMs);
+}
+
+async function pollLoop() {
+  await poll();
+  schedulePoll(nextPollDelay(current, Date.now(), POLL_MS));
+}
+
+/** Manual trigger (Refresh, play/pause, sign-in) that keeps the loop aligned. */
+const pollNow = () => { schedulePoll(0); };
 
 // ── lyric clock ───────────────────────────────────────────────────────────
 function tick() {
@@ -220,10 +248,10 @@ function wireUi() {
   });
   $('toggle').addEventListener('click', async () => {
     if (!current || !spotify) return;
-    try { await spotify.togglePlayPause(current.playing); poll(); }
+    try { await spotify.togglePlayPause(current.playing); pollNow(); }
     catch (e) { setState(`error: ${e.message}`, true); }
   });
-  $('refresh').addEventListener('click', () => poll());
+  $('refresh').addEventListener('click', () => pollNow());
 
   $('client-id').addEventListener('change', () => {
     cfg.clientId = $('client-id').value.trim();
@@ -252,7 +280,7 @@ function wireUi() {
       $('auth-step').hidden = true;
       $('code').value = '';
       paint();
-      poll();
+      pollNow();
     } catch (e) {
       err.textContent = `Sign-in failed: ${e.message}`;
       err.hidden = false;
@@ -297,15 +325,14 @@ function wireUi() {
       send(CH.PING, ping());
     });
     gm.device.onButton(({ action }) => {
-      if (action === 'double' && current && spotify) spotify.togglePlayPause(current.playing).then(poll, () => {});
+      if (action === 'double' && current && spotify) spotify.togglePlayPause(current.playing).then(pollNow, () => {});
     });
   } catch { /* device events are optional */ }
 
   send(CH.PING, ping());
 
   if (spotify.signedIn) {
-    poll();
-    setInterval(poll, POLL_MS);
+    pollNow();                 // self-reschedules; tightens near a track boundary
     setInterval(tick, TICK_MS);
     setInterval(() => { if (hudPresent) pushClock(); }, CLOCK_MS);
     setInterval(() => {

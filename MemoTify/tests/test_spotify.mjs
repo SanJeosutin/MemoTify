@@ -1,6 +1,6 @@
 // Pure Spotify helpers. No network: fetch is injected. Run: node tests/test_spotify.mjs
 import assert from 'node:assert/strict';
-import { interpolatedPosition, buildAuthUrl, extractCode, normaliseTrack } from '../phone-plugin/spotify.js';
+import { interpolatedPosition, buildAuthUrl, extractCode, normaliseTrack, nextPollDelay, MIN_POLL_MS, TRACK_END_GRACE_MS } from '../phone-plugin/spotify.js';
 
 let pass = 0;
 const it = (name, fn) => {
@@ -59,6 +59,43 @@ it('normalises a currently-playing payload, joining artists', () => {
 it('normaliseTrack returns null when nothing is playing', () => {
   assert.equal(normaliseTrack({ is_playing: false }, 1), null);
   assert.equal(normaliseTrack(null, 1), null);
+});
+
+// ---- nextPollDelay: how soon to re-check Spotify for a track change ----
+
+it('polls right after the current track is due to end', () => {
+  // 10 s left of a 200 s track -> wake just past the boundary, not in 15 s.
+  const t = { durationMs: 200000, progressMs: 190000, playing: true, fetchedAt: 1000 };
+  assert.equal(nextPollDelay(t, 1000, 15000), 10000 + TRACK_END_GRACE_MS);
+});
+
+it('accounts for elapsed time since the track was fetched', () => {
+  const t = { durationMs: 200000, progressMs: 190000, playing: true, fetchedAt: 1000 };
+  // 4 s later only 6 s remain.
+  assert.equal(nextPollDelay(t, 5000, 15000), 6000 + TRACK_END_GRACE_MS);
+});
+
+it('never polls faster than the floor, even past the track end', () => {
+  const t = { durationMs: 60000, progressMs: 59999, playing: true, fetchedAt: 0 };
+  assert.ok(nextPollDelay(t, 999999, 15000) >= MIN_POLL_MS);
+  assert.ok(nextPollDelay(t, 0, 15000) >= MIN_POLL_MS);
+});
+
+it('falls back to the idle interval when paused or track-less', () => {
+  const t = { durationMs: 200000, progressMs: 1000, playing: false, fetchedAt: 0 };
+  assert.equal(nextPollDelay(t, 0, 15000), 15000);
+  assert.equal(nextPollDelay(null, 0, 15000), 15000);
+});
+
+it('never waits longer than the idle interval mid-track', () => {
+  // 150 s remain, but we still check every 15 s so manual skips are caught.
+  const t = { durationMs: 200000, progressMs: 50000, playing: true, fetchedAt: 0 };
+  assert.equal(nextPollDelay(t, 0, 15000), 15000);
+});
+
+it('treats an unknown duration as idle rather than polling in a tight loop', () => {
+  const t = { durationMs: 0, progressMs: 0, playing: true, fetchedAt: 0 };
+  assert.equal(nextPollDelay(t, 0, 15000), 15000);
 });
 
 console.log(`---\npassed: ${pass}  failed: ${process.exitCode ? 'see above' : 0}`);

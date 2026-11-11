@@ -52,6 +52,27 @@ export function interpolatedPosition(track, nowMs) {
   return Math.min(track.durationMs, track.progressMs + (nowMs - track.fetchedAt));
 }
 
+/** Never hammer the Web API, even if a track reports as already finished. */
+export const MIN_POLL_MS = 1000;
+/** Spotify needs a moment to report the *next* track after a boundary. */
+export const TRACK_END_GRACE_MS = 1200;
+
+/**
+ * How long to wait before re-checking Spotify.
+ *
+ * A fixed interval makes an automatic track change take up to `idleMs` to
+ * appear on the glasses. Since we know the duration and position, we can wake
+ * up just after the current track is due to end and pick the new song up
+ * almost immediately. Mid-track we still fall back to `idleMs` so a manual
+ * skip, pause or device switch is caught too.
+ */
+export function nextPollDelay(track, nowMs, idleMs) {
+  if (!track || !track.playing || !track.durationMs) return idleMs;
+  const remaining = track.durationMs - interpolatedPosition(track, nowMs);
+  if (remaining + TRACK_END_GRACE_MS >= idleMs) return idleMs;
+  return Math.max(MIN_POLL_MS, remaining + TRACK_END_GRACE_MS);
+}
+
 export function normaliseTrack(payload, nowMs) {
   const item = payload && payload.item;
   if (!item) return null;
@@ -129,8 +150,13 @@ export function createClient({ clientId, store, fetchImpl = fetch }) {
       await store.set('sp_expires_at', '0');
     },
     async api(path, init) {
-      if (!accessToken) throw new Error('Not signed in');
-      if (Date.now() > expiresAt - 30000) await this.refresh();
+      // A missing/stale access token is recoverable whenever we still hold a
+      // refresh token (e.g. the plugin was closed past expiry) — refresh
+      // rather than dead-ending the user on "Not signed in".
+      if (!accessToken || Date.now() > expiresAt - 30000) {
+        if (!refreshToken) throw new Error('Not signed in');
+        await this.refresh();
+      }
       const resp = await fetchImpl(`https://api.spotify.com/v1${path}`, {
         ...init,
         headers: { ...(init && init.headers), Authorization: `Bearer ${accessToken}` },
