@@ -1,0 +1,11 @@
+{
+  "id": "dev.sanjustin.memotify-hud",
+  "name": "MemoTify HUD",
+  "version": 1,
+  "abi_version": 256,
+  "provides": {
+    "protocols": [
+      { "id": "sanjustin.memotify", "version": "1.0" }
+    ]
+  }
+}
