@@ -87,25 +87,47 @@ export function pickCoverUrl(images) {
 }
 
 /**
+ * Decode an image URL to something canvas can draw.
+ *
+ * Prefers fetch -> blob -> createImageBitmap over `new Image()` with
+ * crossOrigin='anonymous'. Chrome keys its image cache by CORS mode, so a URL
+ * already cached from a plain non-CORS load makes the crossOrigin request fail
+ * outright ("cover load failed") even though the CDN sends ACAO:*. The host app
+ * may well have loaded the same art without CORS, so that trap is live in
+ * production, not just in a test harness. The <img> path stays as a fallback
+ * for runtimes without createImageBitmap.
+ */
+async function decodeImage(url) {
+  if (typeof fetch === 'function' && typeof createImageBitmap === 'function') {
+    try {
+      const resp = await fetch(url, { mode: 'cors' });
+      if (resp.ok) return await createImageBitmap(await resp.blob());
+    } catch { /* fall through to the <img> path */ }
+  }
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('cover load failed'));
+    img.src = url;
+  });
+}
+
+/**
  * Download and encode a cover. Browser-only (needs canvas); returns null on
  * any failure so a missing cover can never break playback display.
  */
 export async function fetchCoverPayload(url, size = COVER_SIZE) {
   if (!url || typeof document === 'undefined') return null;
   try {
-    const bitmap = await new Promise((resolve, reject) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';        // i.scdn.co sends ACAO:*
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('cover load failed'));
-      img.src = url;
-    });
+    const bitmap = await decodeImage(url);
     const canvas = document.createElement('canvas');
     canvas.width = size;
     canvas.height = size;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(bitmap, 0, 0, size, size);
     const { data } = ctx.getImageData(0, 0, size, size);
+    if (typeof bitmap.close === 'function') bitmap.close();   // free the decoded bitmap
     return encodeCover(data, size, size);
   } catch {
     return null;

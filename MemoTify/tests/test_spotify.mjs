@@ -1,5 +1,6 @@
 // Pure Spotify helpers. No network: fetch is injected. Run: node tests/test_spotify.mjs
 import assert from 'node:assert/strict';
+import { pickCoverUrl } from '../phone-plugin/cover.js';
 import {
   interpolatedPosition, buildAuthUrl, extractCode, normaliseTrack,
   nextPollDelay, shouldPushProgress, POLL, MIN_POLL_MS, TRACK_END_GRACE_MS,
@@ -49,14 +50,33 @@ it('normalises a currently-playing payload, joining artists', () => {
     is_playing: true, progress_ms: 4200,
     item: {
       id: 'x1', name: 'Splinter', duration_ms: 223511,
-      album: { name: 'Hiss' },
+      album: { name: 'Hiss', images: [{ url: 'u64', width: 64 }, { url: 'u640', width: 640 }] },
       artists: [{ name: 'MYRNE' }, { name: 'salem ilese' }],
     },
   }, 777);
   assert.deepEqual(t, {
     id: 'x1', title: 'Splinter', artist: 'MYRNE, salem ilese', album: 'Hiss',
+    albumImages: [{ url: 'u64', width: 64 }, { url: 'u640', width: 640 }],
     durationMs: 223511, progressMs: 4200, playing: true, fetchedAt: 777,
   });
+});
+
+it('normaliseTrack tolerates a track with no album images', () => {
+  const t = normaliseTrack({
+    is_playing: true, progress_ms: 0,
+    item: { id: 'x2', name: 'N', duration_ms: 1, artists: [] },
+  }, 1);
+  assert.deepEqual(t.albumImages, [], 'must be an empty array, never undefined');
+  assert.equal(pickCoverUrl(t.albumImages), null);
+});
+
+it('picks the smallest album image at or above the cover size', () => {
+  assert.equal(pickCoverUrl([
+    { url: 'small', width: 32 }, { url: 'just-right', width: 64 }, { url: 'huge', width: 640 },
+  ]), 'just-right');
+  assert.equal(pickCoverUrl([{ url: 'only-tiny', width: 32 }]), 'only-tiny');
+  assert.equal(pickCoverUrl([]), null);
+  assert.equal(pickCoverUrl(undefined), null);
 });
 
 it('normaliseTrack returns null when nothing is playing', () => {

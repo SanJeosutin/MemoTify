@@ -150,6 +150,7 @@ export function normaliseTrack(payload, nowMs) {
     title: item.name,
     artist: (item.artists || []).map((a) => a.name).join(', '),
     album: (item.album && item.album.name) || '',
+    albumImages: (item.album && item.album.images) || [],
     durationMs: item.duration_ms || 0,
     progressMs: payload.progress_ms || 0,
     playing: !!payload.is_playing,

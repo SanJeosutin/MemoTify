@@ -11,6 +11,7 @@
 import { createGMPlugin } from './vendor/gm-plugin-web-sdk.esm.js';
 import { CH, LINE_FLAG, ping, track, progress, line, clock, ui, parseHello } from './memotify-codec.js';
 import { fetchLyrics, indexAt, holdFor } from './lyrics.js';
+import { fetchCoverPayload, pickCoverUrl, clearCover } from './cover.js';
 import {
   REDIRECT_URI, createClient, buildAuthUrl, challengeFor, makeVerifier,
   extractCode, interpolatedPosition, nextPollDelay, shouldPushProgress,
@@ -102,7 +103,10 @@ const pushTrack = () => {
 };
 
 /** Everything the glasses need to render from scratch. */
-const resendAll = () => { pushUi(); pushClock(); pushTrack(); };
+const resendAll = () => {
+  pushUi(); pushClock(); pushTrack();
+  if (current) loadCoverFor(current);     // a plugin launched mid-song gets art
+};
 
 // ── playback poll ─────────────────────────────────────────────────────────
 /** In-flight poll, so a concurrent caller joins it instead of being dropped. */
@@ -142,6 +146,20 @@ function loadLyricsFor(t) {
   }, () => { /* fetchLyrics never rejects, but stay defensive */ });
 }
 
+/** Token so a slow cover download for an old song cannot overwrite a new one. */
+let coverJob = 0;
+
+/** Fetch + push the album cover, fully independent of lyrics and playback. */
+function loadCoverFor(t) {
+  const job = ++coverJob;
+  const url = pickCoverUrl(t && t.albumImages);
+  if (!url) { send(CH.COVER, clearCover()); return; }
+  fetchCoverPayload(url).then((payload) => {
+    if (job !== coverJob) return;           // superseded by a newer song
+    send(CH.COVER, payload || clearCover());
+  }, () => { if (job === coverJob) send(CH.COVER, clearCover()); });
+}
+
 async function pollOnce() {
   try {
     const t = await spotify.currentlyPlaying();
@@ -150,7 +168,13 @@ async function pollOnce() {
     current = t;
     if (!t) {
       setState('nothing playing');
-      if (changed) { markActivity(); lyrics = []; lyricsForId = null; pushTrack(); }
+      if (changed) {
+        markActivity();
+        lyrics = []; lyricsForId = null;
+        pushTrack();
+        coverJob++;                      // cancel any in-flight download
+        send(CH.COVER, clearCover());
+      }
     } else {
       setState(`${t.playing ? '▶' : '⏸'} ${t.artist} — ${t.title}`);
       if (changed) {
@@ -159,6 +183,7 @@ async function pollOnce() {
         // lyrics and cover stream in separately and cannot hold this up.
         pushTrack();
         loadLyricsFor(t);
+        loadCoverFor(t);
       } else {
         if (wasPlaying !== t.playing) markActivity();
         // Covers pause, resume AND seek — a scrub changes neither the track

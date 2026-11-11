@@ -1,9 +1,10 @@
 // Pure cover-encoding tests: greyscale pixels -> indexed-4bit GM payload.
 // Run: node tests/test_cover.mjs
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   COVER_SIZE, COVER_PALETTE_BYTES, coverPayloadBytes,
-  encodeCover, clearCover, greyToIndex,
+  encodeCover, clearCover, greyToIndex, fetchCoverPayload,
 } from '../phone-plugin/cover.js';
 
 let pass = 0;
@@ -84,5 +85,37 @@ it('clearCover is a 3-byte CLEAR with zero geometry', () => {
 it('rejects geometry that does not fit a byte', () => {
   assert.throws(() => encodeCover(new Uint8Array(4), 300, 1));
 });
+
+/*
+ * Regression: fetchCoverPayload used `new Image()` with crossOrigin='anonymous'.
+ * Chrome keys its image cache by CORS mode, so art already cached from a plain
+ * non-CORS load made that request fail outright and the cover silently never
+ * appeared. It now prefers fetch + createImageBitmap. Verified live in Browser
+ * Studio against i.scdn.co; here we assert the source no longer depends on the
+ * <img> path alone, and that a missing canvas still degrades to null.
+ */
+it('prefers fetch + createImageBitmap over a CORS-keyed <img> load', () => {
+  const src = readFileSync(
+    new URL('../phone-plugin/cover.js', import.meta.url), 'utf8');
+  assert.match(src, /createImageBitmap/, 'must use createImageBitmap');
+  assert.match(src, /mode: 'cors'/, 'must fetch with explicit CORS mode');
+  const decode = src.slice(src.indexOf('async function decodeImage'));
+  assert.ok(
+    decode.indexOf('createImageBitmap') < decode.indexOf("new Image()"),
+    'the bitmap path must be tried BEFORE the <img> fallback',
+  );
+});
+
+await (async () => {
+  const name = 'fetchCoverPayload degrades to null without a DOM';
+  try {
+    // Node has no `document`, so this exercises the guard rather than canvas.
+    const r = await fetchCoverPayload('https://example.invalid/a.jpg');
+    assert.equal(r, null);
+    pass++; console.log(`ok   - ${name}`);
+  } catch (e) {
+    console.log(`FAIL - ${name}\n       ${e.message}`); process.exitCode = 1;
+  }
+})();
 
 console.log(`---\npassed: ${pass}  failed: ${process.exitCode ? 'see above' : 0}`);
