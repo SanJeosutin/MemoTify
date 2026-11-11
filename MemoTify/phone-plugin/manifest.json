@@ -1,0 +1,32 @@
+{
+  "id": "com.sanjustin.memotify",
+  "name": "MemoTify",
+  "version": "0.1.0",
+  "entry": "index.html",
+  "bridgeVersion": "2.0",
+  "permissions": [
+    {
+      "name": "network",
+      "required": true,
+      "reason": "Read Spotify playback state and fetch synced lyrics from lrclib.net"
+    },
+    { "name": "storage", "required": true },
+    {
+      "name": "device.messaging",
+      "required": true,
+      "scope": { "channels": [19712, 19713, 19714, 19715, 19716, 19717, 19840] }
+    },
+    {
+      "name": "device.events",
+      "required": false,
+      "scope": { "types": ["button", "connection"] }
+    },
+    { "name": "device.info", "required": false }
+  ],
+  "deviceRequirements": {
+    "preferredPluginId": "dev.sanjustin.memotify-hud",
+    "protocols": [{ "id": "sanjustin.memotify", "minVersion": "1.0" }]
+  },
+  "schemaVersion": 2,
+  "permissionPolicyVersion": 1
+}

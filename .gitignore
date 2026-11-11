@@ -1,0 +1,17 @@
+# Build output — never commit (.mmpkg can embed user tokens).
+MemoTify/releases/
+**/.build/
+*.mmpkg
+*.gmp
+*.review.json
+*.review-source.enc
+
+# Desktop simulator artifacts
+MemoTify/glasses-plugin/sim/sim
+MemoTify/glasses-plugin/sim/sim.dSYM/
+MemoTify/glasses-plugin/sim/*.pgm
+MemoTify/glasses-plugin/sim/*.png
+MemoTify/glasses-plugin/sim/sim.log
+
+.DS_Store
+node_modules/
