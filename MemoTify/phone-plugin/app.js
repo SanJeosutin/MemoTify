@@ -13,10 +13,10 @@ import { CH, LINE_FLAG, ping, track, progress, line, clock, ui, parseHello } fro
 import { fetchLyrics, indexAt, holdFor } from './lyrics.js';
 import {
   REDIRECT_URI, createClient, buildAuthUrl, challengeFor, makeVerifier,
-  extractCode, interpolatedPosition, nextPollDelay,
+  extractCode, interpolatedPosition, nextPollDelay, shouldPushProgress,
 } from './spotify.js';
 
-const POLL_MS = 15000;      // idle Spotify poll; shortens near a track boundary
+// Poll cadence lives in spotify.js POLL; see nextPollDelay().
 const TICK_MS = 250;        // lyric clock
 const CLOCK_MS = 30000;     // wall clock / battery push
 const WATCHDOG_MS = 5000;
@@ -40,6 +40,15 @@ let lastIdx = Number.MIN_SAFE_INTEGER;
 let hudPresent = false;
 let trackDelivered = false;
 let watchdogTries = 0;
+
+/** Last user action or detected change — drives the fast-poll window. */
+let lastActivityAt = -Infinity;
+/** Set by a 429; the loop will not poll again before this. */
+let backoffUntil = 0;
+/** What we last told the glasses, so we can detect seeks. */
+let pushedProgress = null;
+
+const markActivity = () => { lastActivityAt = Date.now(); };
 
 const store = {
   get: async (k) => { try { return (await gm.storage.get(k)).value ?? null; } catch { return null; } },
@@ -69,12 +78,24 @@ const pushClock = () => {
   return send(CH.CLOCK, clock(d.getHours(), d.getMinutes(), d.getSeconds(), null, false));
 };
 
+/** Send CH_PROGRESS and remember it, so a later seek is detectable. */
+const pushProgress = () => {
+  if (!current) return;
+  const now = Date.now();
+  const positionMs = interpolatedPosition(current, now);
+  send(CH.PROGRESS, progress(positionMs, current.playing));
+  pushedProgress = {
+    trackId: current.id, positionMs, playing: current.playing, atMs: now,
+  };
+};
+
 const pushTrack = () => {
   if (current) {
     send(CH.TRACK, track(current.title, current.artist, current.durationMs));
-    send(CH.PROGRESS, progress(interpolatedPosition(current, Date.now()), current.playing));
+    pushProgress();
   } else {
     send(CH.TRACK, track('MemoTify', 'Nothing playing', 0));
+    pushedProgress = null;
   }
   trackDelivered = true;
   lastIdx = Number.MIN_SAFE_INTEGER;   // force the next tick to resend the line
@@ -94,6 +115,33 @@ function poll() {
   return inFlight;
 }
 
+/** Monotonic token so a slow fetch for an old song can never win a race. */
+let lyricsJob = 0;
+
+/**
+ * Fetch lyrics WITHOUT blocking the poll loop. This used to be awaited
+ * inside the poll, so a slow lrclib delayed every pause/skip detection.
+ */
+function loadLyricsFor(t) {
+  const job = ++lyricsJob;
+  lyrics = [];
+  lyricsForId = t.id;
+  lastIdx = Number.MIN_SAFE_INTEGER;
+  send(CH.LINE, line('Loading lyrics…', 0, LINE_FLAG.NO_ANIM | LINE_FLAG.PLACEHOLDER));
+  fetchLyrics(t).then((r) => {
+    if (job !== lyricsJob) return;          // superseded by a newer song
+    lyrics = r.lines;
+    lastIdx = Number.MIN_SAFE_INTEGER;
+    $('lyr-pill').textContent = r.instrumental ? 'lyrics: instrumental'
+      : lyrics.length ? `lyrics: ${lyrics.length} lines` : 'lyrics: none found';
+    $('lyr-pill').className = `pill${lyrics.length ? ' on' : ''}`;
+    if (!lyrics.length) {
+      send(CH.LINE, line(r.instrumental ? '♪' : 'No synced lyrics', 0,
+        LINE_FLAG.NO_ANIM | LINE_FLAG.PLACEHOLDER));
+    }
+  }, () => { /* fetchLyrics never rejects, but stay defensive */ });
+}
+
 async function pollOnce() {
   try {
     const t = await spotify.currentlyPlaying();
@@ -102,42 +150,33 @@ async function pollOnce() {
     current = t;
     if (!t) {
       setState('nothing playing');
-      if (changed) { lyrics = []; lyricsForId = null; pushTrack(); }
+      if (changed) { markActivity(); lyrics = []; lyricsForId = null; pushTrack(); }
     } else {
       setState(`${t.playing ? '▶' : '⏸'} ${t.artist} — ${t.title}`);
       if (changed) {
-        lyrics = [];
-        lyricsForId = t.id;
-        // Push the new title/artist/duration first so the HUD switches songs
-        // the instant we notice, instead of waiting on the lyric fetch.
+        markActivity();
+        // Title/artist/duration first so the HUD swaps songs immediately;
+        // lyrics and cover stream in separately and cannot hold this up.
         pushTrack();
-        send(CH.LINE, line('Loading lyrics…', 0, LINE_FLAG.NO_ANIM | LINE_FLAG.PLACEHOLDER));
-        const r = await fetchLyrics(t);
-        if (lyricsForId === t.id) {
-          lyrics = r.lines;
-          lastIdx = Number.MIN_SAFE_INTEGER;
-          $('lyr-pill').textContent = r.instrumental ? 'lyrics: instrumental'
-            : lyrics.length ? `lyrics: ${lyrics.length} lines` : 'lyrics: none found';
-          $('lyr-pill').className = `pill${lyrics.length ? ' on' : ''}`;
-          if (!lyrics.length) {
-            send(CH.LINE, line(r.instrumental ? '♪' : 'No synced lyrics', 0,
-              LINE_FLAG.NO_ANIM | LINE_FLAG.PLACEHOLDER));
-          }
-        }
-      } else if (t.playing !== wasPlaying) {
-        send(CH.PROGRESS, progress(interpolatedPosition(t, Date.now()), t.playing));
+        loadLyricsFor(t);
+      } else {
+        if (wasPlaying !== t.playing) markActivity();
+        // Covers pause, resume AND seek — a scrub changes neither the track
+        // id nor the play state, so it used to go unnoticed entirely.
+        if (shouldPushProgress(t, Date.now(), pushedProgress)) pushProgress();
       }
     }
   } catch (err) {
+    if (err.retryAfterMs) backoffUntil = Date.now() + err.retryAfterMs;
     setState(`error: ${err.message}`, true);
   }
 }
 
 /**
- * Self-rescheduling poll loop. A fixed 15 s interval meant an automatic song
- * change could take up to 15 s to reach the glasses; instead we re-arm after
- * every poll, waking just past the current track's end so the next song is
- * picked up within ~1-2 s.
+ * Self-rescheduling poll loop. A fixed 15 s interval meant any change made
+ * outside this plugin could take up to 15 s to reach the glasses; instead we
+ * re-arm after every poll on the adaptive cadence, which also wakes just past
+ * the current track's end so the next song is picked up immediately.
  */
 let pollTimer = null;
 
@@ -148,7 +187,11 @@ function schedulePoll(delayMs) {
 
 async function pollLoop() {
   await poll();
-  schedulePoll(nextPollDelay(current, Date.now(), POLL_MS));
+  const now = Date.now();
+  schedulePoll(Math.max(
+    nextPollDelay(current, now, lastActivityAt),
+    backoffUntil - now,
+  ));
 }
 
 /** Manual trigger (Refresh, play/pause, sign-in) that keeps the loop aligned. */
@@ -222,6 +265,33 @@ function bindSetting(id, key, read) {
   });
 }
 
+/**
+ * Apply a play/pause the user asked US for: update local state and the HUD
+ * first, then tell Spotify. Waiting for that round-trip is what made the
+ * plugin's own button feel laggy. If the call fails, the reconciling poll
+ * in `finally` lets the real state win.
+ */
+async function setPlaying(shouldPlay) {
+  if (!current || !spotify) return;
+  markActivity();
+  const now = Date.now();
+  current = {
+    ...current,
+    progressMs: interpolatedPosition(current, now),
+    playing: shouldPlay,
+    fetchedAt: now,
+  };
+  pushProgress();
+  setState(`${shouldPlay ? '▶' : '⏸'} ${current.artist} — ${current.title}`);
+  try {
+    await spotify.setPlaying(shouldPlay);
+  } catch (e) {
+    setState(`error: ${e.message}`, true);
+  } finally {
+    pollNow();
+  }
+}
+
 function wireUi() {
   $('offset').addEventListener('input', () => {
     cfg.offsetMs = Number($('offset').value);
@@ -246,12 +316,10 @@ function wireUi() {
     pushClock();
     send(CH.LINE, line('Sing along — the HUD is alive', 4000, 0));
   });
-  $('toggle').addEventListener('click', async () => {
-    if (!current || !spotify) return;
-    try { await spotify.togglePlayPause(current.playing); pollNow(); }
-    catch (e) { setState(`error: ${e.message}`, true); }
+  $('toggle').addEventListener('click', () => {
+    if (current) setPlaying(!current.playing);
   });
-  $('refresh').addEventListener('click', () => pollNow());
+  $('refresh').addEventListener('click', () => { markActivity(); pollNow(); });
 
   $('client-id').addEventListener('change', () => {
     cfg.clientId = $('client-id').value.trim();
@@ -309,6 +377,7 @@ function wireUi() {
     if (!hello) return;
     hudPresent = true;
     watchdogTries = 0;
+    markActivity();
     $('hud-pill').textContent = `HUD: ${hello.width}×${hello.height}`;
     $('hud-pill').className = 'pill on';
     // Idempotent: the plugin re-HELLOs until it has state. Resend whenever it
@@ -325,7 +394,7 @@ function wireUi() {
       send(CH.PING, ping());
     });
     gm.device.onButton(({ action }) => {
-      if (action === 'double' && current && spotify) spotify.togglePlayPause(current.playing).then(pollNow, () => {});
+      if (action === 'double' && current) setPlaying(!current.playing);
     });
   } catch { /* device events are optional */ }
 

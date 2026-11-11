@@ -98,6 +98,11 @@ export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 5000;
  * reporting the *next* track, so polling before it has elapsed just burns a
  * request on the song we already know about.
  *
+ * A track whose interpolated position has already reached its duration tells
+ * us nothing useful (its position is clamped, and we are past the boundary
+ * anyway), so it falls back to the base interval rather than adding a grace
+ * period it has already served.
+ *
  * @param track           normalised track, or null when nothing is playing
  * @param nowMs           Date.now()
  * @param lastActivityAt  timestamp of the last user action / detected change
@@ -109,7 +114,7 @@ export function nextPollDelay(track, nowMs, lastActivityAt = -Infinity) {
 
   if (playing && track.durationMs) {
     const remaining = track.durationMs - interpolatedPosition(track, nowMs);
-    if (remaining < base) {
+    if (remaining > 0 && remaining < base) {
       return Math.max(POLL.MIN_MS, remaining + POLL.TRACK_END_GRACE_MS);
     }
   }
@@ -249,8 +254,9 @@ export function createClient({ clientId, store, fetchImpl = fetch }) {
       if (!resp.ok) throw new Error(`Spotify ${resp.status}`);
       return normaliseTrack(await resp.json(), Date.now());
     },
-    async togglePlayPause(playing) {
-      await this.api(playing ? '/me/player/pause' : '/me/player/play', { method: 'PUT' });
+    /** @param shouldPlay target state — clearer than passing the old one. */
+    async setPlaying(shouldPlay) {
+      await this.api(shouldPlay ? '/me/player/play' : '/me/player/pause', { method: 'PUT' });
     },
   };
 }
