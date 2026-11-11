@@ -321,6 +321,7 @@ static void compute_layout(void)
 
 static void apply_history_text(void);
 static void apply_cover(void);
+static void layout_text_column(void);
 static void split_line(void);
 static void show_chunk(uint8_t index, bool animate);
 
@@ -392,6 +393,27 @@ static void apply_theme(void)
     for (i = 0; i < 2; i++) st(s.hist[i], GM_PLUGIN_LVGL_STYLE_TEXT_COLOR, gray(fg_level()));
 }
 
+/*
+ * Size the title/artist column. Called from apply_appearance() AND from
+ * apply_cover(): the cover usually arrives on its own message long after the
+ * last CH_UI, and without re-running this a long title would be laid out at
+ * full width and draw straight under the art.
+ */
+static void layout_text_column(void)
+{
+    int32_t avail = s.W - 2 * MARGIN;
+    if (s.title == 0 || s.artist == 0) return;
+    /* Shrink the text column when a cover is showing, so a long title is
+     * ellipsised instead of colliding with the art. */
+    if (s.cover_valid && s.cover_w != 0U)
+        avail -= (int32_t)s.cover_w + COVER_GAP;
+    if (avail < 80) avail = 80;
+    s.ui->obj_set_pos(s.title, MARGIN, TOP);
+    s.ui->obj_set_size(s.title, avail, s.lh_large);
+    s.ui->obj_set_pos(s.artist, MARGIN, TOP + s.lh_large + 2);
+    s.ui->obj_set_size(s.artist, avail, s.lh_def);
+}
+
 /* Re-position and re-show every object for the current appearance settings. */
 static void apply_appearance(void)
 {
@@ -403,18 +425,7 @@ static void apply_appearance(void)
     int32_t content_w = s.W - 2 * MARGIN;
     int i;
 
-    {
-        /* Shrink the text column when a cover is showing, so a long title
-         * is ellipsised instead of colliding with the art. */
-        int32_t text_w_avail = content_w;
-        if (s.cover_valid && s.cover_w != 0U)
-            text_w_avail -= (int32_t)s.cover_w + COVER_GAP;
-        if (text_w_avail < 80) text_w_avail = 80;
-        s.ui->obj_set_pos(s.title, MARGIN, TOP);
-        s.ui->obj_set_size(s.title, text_w_avail, s.lh_large);
-        s.ui->obj_set_pos(s.artist, MARGIN, TOP + s.lh_large + 2);
-        s.ui->obj_set_size(s.artist, text_w_avail, s.lh_def);
-    }
+    layout_text_column();
     show(s.title, show_track);
     show(s.artist, show_track);
 
@@ -686,6 +697,7 @@ static void apply_cover(void)
     if (!s.cover_valid || s.cover_w == 0U || s.cover_h == 0U ||
         (s.ui_flags & UI_SHOW_TRACK) == 0U) {
         show(s.cover, false);
+        layout_text_column();      /* give the width back when art goes away */
         return;
     }
     s.cover_dsc.struct_size = (uint16_t)sizeof(gm_plugin_lvgl_image_dsc_t);
@@ -704,6 +716,7 @@ static void apply_cover(void)
     s.ui->obj_set_pos(s.cover, s.W - MARGIN - s.cover_w, TOP);
     s.ui->obj_set_size(s.cover, s.cover_w, s.cover_h);
     show(s.cover, true);
+    layout_text_column();          /* reserve the room the art now occupies */
 }
 
 /* CH_COVER: u8 w, u8 h, u8 flags, [16x u32 BGRA palette, packed indexes] */
