@@ -1,0 +1,4 @@
+*.zip
+*.review-source.enc
+sim/*.dSYM
+sim/sim
